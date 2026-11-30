@@ -46,38 +46,72 @@ tracker = Tracker()
 
 def landing_point(
     v: tuple[float, float],
-    pos: tuple[float, float],
-    x_max: float,
-    y_max: float,
-    x_min: float = 0.0,
-    y_min: float = 0.0,
+    ball_pos: tuple[float, float],
+    ball_size: tuple[float, float],
+    my_paddle_x: float,
+    table_size: tuple[float, float],
 ) -> tuple[bool, float, tuple[float, float]]:
+    """
+    轻量级离散物理仿真器：完全复刻 PongAIvsAI 引擎的微步退回与离散碰撞逻辑，
+    彻底解决高速球因为非连续步进量化导致的落点预测偏差问题。
+    """
     vx, vy = v
-    x, y = pos
-
     if vx == 0:
-        return False, y, (vx, vy)
+        return False, ball_pos[1] + ball_size[1] / 2.0, (vx, vy)
+
+    px, py = ball_pos
+    w, h = ball_size
+    table_w, table_h = table_size
 
     is_me = vx > 0
-    target_x = x_max if is_me else x_min
-    delta_x = target_x - x
+    target_x = my_paddle_x if is_me else 0.0
 
-    absolute_y = y + (delta_x / abs(vx)) * vy
+    # 复用 length 计算速度模长与微步因子
+    speed_mag = length(v)
+    inv_move_factor = int(speed_mag)
+    move_factor = 1.0 / inv_move_factor if inv_move_factor > 0 else 1.0
 
-    height = y_max - y_min
-    if height <= 0:
-        raise ValueError("y_max 必须大于 y_min")
+    step_vx = vx * move_factor
+    step_vy = vy * move_factor
 
-    rel_y = (absolute_y - y_min) % (2 * height)
+    max_steps = 20000
 
-    if rel_y > height:
-        final_y = y_min + (2 * height - rel_y)
-        final_vy = -vy
-    else:
-        final_y = y_min + rel_y
-        final_vy = vy
+    for _ in range(max_steps):
+        # 判定球是否到达己方/对方底线 x 坐标
+        if is_me and (px + w >= target_x):
+            break
+        if not is_me and (px <= target_x):
+            break
 
-    return is_me, final_y, (vx, final_vy)
+        # 1. 模拟与上下墙壁的离散碰撞与微步回溯 (100% 对齐 PongAIvsAI 引擎)
+        hit_top = py < 0
+        hit_bottom = (py + h) > table_h
+
+        if hit_top or hit_bottom:
+            c = 0
+            dx_back = -0.1 * step_vx
+            dy_back = -0.1 * step_vy
+            while (py < 0) or ((py + h) > table_h):
+                px += dx_back
+                py += dy_back
+                c += 1
+
+            # 翻转 y 方向速度
+            step_vy = -step_vy
+            vy = -vy
+
+            dx_fwd = 0.1 * step_vx
+            dy_fwd = 0.1 * step_vy
+            while c > 0 or (py < 0) or ((py + h) > table_h):
+                px += dx_fwd
+                py += dy_fwd
+                c -= 1
+        else:
+            px += step_vx
+            py += step_vy
+
+    final_y = py + h / 2.0  # 返回球心 y 坐标
+    return is_me, final_y, (vx, vy)
 
 
 def goto(y_target: float, y_cur: float) -> Optional[str]:
@@ -121,17 +155,6 @@ def pos_required(
     return target_paddle_y_center
 
 
-# ---------- 新增：反弹路径的目标点（镜像法） ----------
-# 假设标准视角：玩家在右，面向左，对方底线 x=0，桌面高 H
-#
-#   直接上角:       (0, 0)
-#   直接下角:       (0, H)
-#   经下墙反弹上角: (0, 2H)   -- 球先向下飞，撞 y=H 后反弹到 (0,0)
-#   经上墙反弹下角: (0, -H)   -- 球先向上飞，撞 y=0 后反弹到 (0,H)
-#
-# 与 pos_required 配合时，这些镜像点直接作为 angle_required 的 target 即可，
-# 因为展开图中直线方向就是反弹前的初始出射方向。
-
 PADDLE_SPEED = 1.0   # 游戏里 Paddle.speed = 1
 PADDLE_BOUNCE = 1.2  # 游戏里 paddle_bounce = 1.2
 
@@ -142,18 +165,23 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
 
     if is_right:
         my_paddle_x = paddle_frect.pos[0]
-        ball_x = ball_frect.pos[0] + ball_frect.size[0] / 2.0
-        ball_y = ball_frect.pos[1] + ball_frect.size[1] / 2.0
+        ball_center_x = ball_frect.pos[0] + ball_frect.size[0] / 2.0
+        ball_center_y = ball_frect.pos[1] + ball_frect.size[1] / 2.0
+        ball_topleft = (ball_frect.pos[0], ball_frect.pos[1])
         opp_y = other_paddle_frect.pos[1] + other_paddle_frect.size[1] / 2.0
     else:
         my_paddle_x = table_size[0] - (
             paddle_frect.pos[0] + paddle_frect.size[0]
         )
-        ball_x = table_size[0] - (ball_frect.pos[0] + ball_frect.size[0] / 2.0)
-        ball_y = ball_frect.pos[1] + ball_frect.size[1] / 2.0
+        ball_center_x = table_size[0] - (ball_frect.pos[0] + ball_frect.size[0] / 2.0)
+        ball_center_y = ball_frect.pos[1] + ball_frect.size[1] / 2.0
+        ball_topleft = (
+            table_size[0] - (ball_frect.pos[0] + ball_frect.size[0]),
+            ball_frect.pos[1],
+        )
         opp_y = other_paddle_frect.pos[1] + other_paddle_frect.size[1] / 2.0
 
-    tracker.update_pos((ball_x, ball_y))
+    tracker.update_pos((ball_center_x, ball_center_y))
     v = tracker.get_v()
 
     paddle_y_cur = paddle_frect.pos[1] + paddle_frect.size[1] / 2.0
@@ -162,13 +190,13 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
     if v is None:
         return goto(H / 2.0, paddle_y_cur)
 
+    # 调用离散物理仿真版 landing_point
     is_me, final_y, (final_vx, final_vy) = landing_point(
         v,
-        (ball_x, ball_y),
-        x_max=my_paddle_x,
-        y_max=H,
-        x_min=0.0,
-        y_min=0.0,
+        ball_topleft,
+        ball_frect.size,
+        my_paddle_x,
+        table_size,
     )
 
     if not is_me:
@@ -179,7 +207,7 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
         paddle_h = paddle_frect.size[1]
         half_h = paddle_h / 2.0
         opp_half = other_paddle_frect.size[1] / 2.0
-        speed_in = length(v_in)
+        speed_in = length(v_in)  # 复用 length 辅助函数
 
         # 4 个候选：直接上/下、反弹上/下
         corner_defs = {
@@ -203,7 +231,7 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
                 return float("inf")
             dx = corner[0] - hit_pos[0]
             dy = corner[1] - hit_pos[1]
-            dist = math.hypot(dx, dy)
+            dist = length((dx, dy))  # 复用 length 辅助函数
             return dist / (PADDLE_BOUNCE * speed_in)
 
         def opp_time_to_y(corner_y):
@@ -245,7 +273,7 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
             elif alt_bank in feasible:
                 target_paddle_y = feasible[alt_bank]
             else:
-                # 全部不可行 -> 回退到原逻辑（先打远角，出界换另一个直接角）
+                # 全部不可行 -> 回退到原逻辑
                 if opp_y > H / 2.0:
                     primary_corner = (0.0, 0.0)
                     alt_corner = (0.0, float(H))
@@ -261,3 +289,4 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
                 target_paddle_y = ty
 
     return goto(target_paddle_y, paddle_y_cur)
+
