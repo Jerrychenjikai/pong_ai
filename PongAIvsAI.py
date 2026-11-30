@@ -386,8 +386,9 @@ def init_game():
 
     import chaser_ai
     import pong_ai
+    import pong_ai1
 
-    paddles[0].move_getter = chaser_ai.pong_ai
+    paddles[0].move_getter = pong_ai1.pong_ai
     #paddles[1].move_getter = directions_from_input #chaser_ai.pong_ai
     paddles[1].move_getter = pong_ai.pong_ai
 

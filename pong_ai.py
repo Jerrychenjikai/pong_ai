@@ -183,18 +183,39 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
         # Ball flying towards opponent: move to center
         target_paddle_y = table_size[1] / 2.0
     else:
-        # Ball flying towards player: aim at the furthest opponent corner
+        # 1. 确定首选角落（距离对方更远的角落）和备选角落
         if opp_y > table_size[1] / 2.0:
-            target_corner = (0.0, 0.0)  # Top corner
+            primary_corner = (0.0, 0.0)  # 上角落
+            alt_corner = (0.0, float(table_size[1]))  # 下角落
         else:
-            target_corner = (0.0, float(table_size[1]))  # Bottom corner
+            primary_corner = (0.0, float(table_size[1]))  # 下角落
+            alt_corner = (0.0, 0.0)  # 上角落
 
-        angle_req = angle_required((my_paddle_x, final_y), target_corner)
+        # 2. 计算打向首选角落所需的目标球拍位置
+        angle_req = angle_required((my_paddle_x, final_y), primary_corner)
         target_paddle_y = pos_required(
             angle_req,
             (my_paddle_x, final_y),
             (final_vx, final_vy),
             paddle_frect.size[1],
         )
+
+        # 3. 检查算出的目标球拍位置是否超出棋盘上/下边界
+        paddle_h = paddle_frect.size[1]
+        half_h = paddle_h / 2.0
+        is_out_of_bounds = (
+            (target_paddle_y - half_h < 0.0)
+            or (target_paddle_y + half_h > table_size[1])
+        )
+
+        # 4. 如果超出棋盘边界，改打另一个角落
+        if is_out_of_bounds:
+            angle_req = angle_required((my_paddle_x, final_y), alt_corner)
+            target_paddle_y = pos_required(
+                angle_req,
+                (my_paddle_x, final_y),
+                (final_vx, final_vy),
+                paddle_frect.size[1],
+            )
 
     return goto(target_paddle_y, paddle_y_cur)
