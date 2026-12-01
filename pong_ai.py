@@ -303,7 +303,7 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
     )
 
     if not is_me:
-        # ------------------ 动态前瞻防守/预定位策略 ------------------
+        # ------------------ 动态前瞻防守/预定位策略（升级为21点采样） ------------------
         max_opp_dist = PADDLE_SPEED * flight_time
         opp_h = other_paddle_frect.size[1]
         opp_half = opp_h / 2.0
@@ -319,8 +319,12 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
             opp_ball_topleft = (0.0, final_y - ball_h / 2.0)
             ret_y_list = []
 
-            sample_points = (hit_y_min, hit_y_max, (hit_y_min + hit_y_max) / 2.0)
-            for y_opp in sample_points:
+            num_samples = 21
+            for i in range(num_samples):
+                if hit_y_min == hit_y_max:
+                    y_opp = hit_y_min
+                else:
+                    y_opp = hit_y_min + (hit_y_max - hit_y_min) * (i / (num_samples - 1))
                 v_out = get_bounce_v(
                     (final_vx, final_vy), final_y, y_opp, opp_h
                 )
@@ -338,7 +342,7 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
             target_paddle_y = (min_ret_y + max_ret_y) / 2.0
         else:
             target_paddle_y = H / 2.0
-        # -----------------------------------------------------------
+        # ---------------------------------------------------------------------------
 
     else:
         # ------------------ 我方进攻击球决策逻辑 ------------------
@@ -408,7 +412,7 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
             elif alt_bank in feasible:
                 target_paddle_y = feasible[alt_bank]
 
-        # 4. 新版保底策略：优选与次选均不可达时，在当前实际能够击到球的范围内，打到离对方当前位置最远的点
+        # 4. 保底策略：在可触球范围内均匀采样 21 点，选离对方最远的出球点
         if target_paddle_y is None:
             min_y = max(half_h, final_y - half_h)
             max_y = min(H - half_h, final_y + half_h)
