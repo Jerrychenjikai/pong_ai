@@ -350,8 +350,11 @@ def game_loop(screen, paddles, ball, table_size, clock_rate, turn_wait_rate, sco
     clock.tick(2)
 
     pygame.event.pump()
-    while any(pygame.key.get_pressed()):
+    pygame.event.pump()
+    keys = pygame.key.get_pressed()
+    while any(keys[i] for i in range(len(keys))):
         pygame.event.pump()
+        keys = pygame.key.get_pressed()
         clock.tick(30)
 
     print(score)
@@ -386,8 +389,9 @@ def init_game():
 
     import chaser_ai
     import pong_ai
+    import pong_ai_old
 
-    paddles[0].move_getter = chaser_ai.pong_ai
+    paddles[0].move_getter = pong_ai_old.pong_ai
     #paddles[1].move_getter = directions_from_input #chaser_ai.pong_ai
     paddles[1].move_getter = pong_ai.pong_ai
 

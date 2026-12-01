@@ -4,6 +4,8 @@ from typing import Optional
 # assume player always on the right
 
 MAXX = 1e20
+PADDLE_SPEED = 1.0   # 游戏里 Paddle.speed = 1
+PADDLE_BOUNCE = 1.2  # 游戏里 paddle_bounce = 1.2
 
 
 def length(v: tuple[float, float]) -> float:
@@ -50,14 +52,15 @@ def landing_point(
     ball_size: tuple[float, float],
     my_paddle_x: float,
     table_size: tuple[float, float],
-) -> tuple[bool, float, tuple[float, float]]:
+) -> tuple[bool, float, tuple[float, float], float]:
     """
-    轻量级离散物理仿真器：完全复刻 PongAIvsAI 引擎的微步退回与离散碰撞逻辑，
-    彻底解决高速球因为非连续步进量化导致的落点预测偏差问题。
+    优化版物理仿真器：利用除法计算小球到达墙壁/目标x所需的步数，
+    直接批量跨步移动到碰撞前的位置，再模拟碰撞与速度翻转逻辑。
+    返回值：(is_me, 预测球心y, 最终速度(vx, vy), 飞行所需总游戏时间/步数)
     """
     vx, vy = v
     if vx == 0:
-        return False, ball_pos[1] + ball_size[1] / 2.0, (vx, vy)
+        return False, ball_pos[1] + ball_size[1] / 2.0, (vx, vy), 0.0
 
     px, py = ball_pos
     w, h = ball_size
@@ -66,7 +69,6 @@ def landing_point(
     is_me = vx > 0
     target_x = my_paddle_x if is_me else 0.0
 
-    # 复用 length 计算速度模长与微步因子
     speed_mag = length(v)
     inv_move_factor = int(speed_mag)
     move_factor = 1.0 / inv_move_factor if inv_move_factor > 0 else 1.0
@@ -75,15 +77,50 @@ def landing_point(
     step_vy = vy * move_factor
 
     max_steps = 20000
+    steps_count = 0
 
-    for _ in range(max_steps):
-        # 判定球是否到达己方/对方底线 x 坐标
+    while steps_count < max_steps:
+        # 1. 检查是否已到达目标 x 坐标
         if is_me and (px + w >= target_x):
             break
         if not is_me and (px <= target_x):
             break
 
-        # 1. 模拟与上下墙壁的离散碰撞与微步回溯 (100% 对齐 PongAIvsAI 引擎)
+        # 2. 计算到达目标 x 所需的总步数
+        dist_x = target_x - (px + w) if is_me else target_x - px
+        if (is_me and dist_x <= 0) or (not is_me and dist_x >= 0):
+            break
+        steps_to_target = math.ceil(dist_x / step_vx)
+
+        # 3. 利用除法计算到达上下墙壁前可连续移动的安全步数
+        if step_vy < 0:
+            steps_to_wall = int(py / (-step_vy))
+        elif step_vy > 0:
+            steps_to_wall = int((table_h - (py + h)) / step_vy)
+        else:
+            steps_to_wall = max_steps
+
+        steps_to_wall = max(0, steps_to_wall)
+
+        # 4. 取最小值，直接批量跨步移动
+        n_jump = min(steps_to_wall, steps_to_target)
+
+        if n_jump > 0:
+            px += step_vx * n_jump
+            py += step_vy * n_jump
+            steps_count += n_jump
+
+            if is_me and (px + w >= target_x):
+                break
+            if not is_me and (px <= target_x):
+                break
+
+        # 5. 前进一步进入碰撞判定区
+        px += step_vx
+        py += step_vy
+        steps_count += 1
+
+        # 6. 模拟与上下墙壁的离散碰撞与微步回溯
         hit_top = py < 0
         hit_bottom = (py + h) > table_h
 
@@ -106,12 +143,44 @@ def landing_point(
                 px += dx_fwd
                 py += dy_fwd
                 c -= 1
-        else:
-            px += step_vx
-            py += step_vy
 
     final_y = py + h / 2.0  # 返回球心 y 坐标
-    return is_me, final_y, (vx, vy)
+    flight_time = steps_count * move_factor
+    return is_me, final_y, (vx, vy), flight_time
+
+
+def get_bounce_v(
+    v_in: tuple[float, float],
+    ball_y: float,
+    opp_paddle_y: float,
+    paddle_h: float,
+) -> tuple[float, float]:
+    """
+    复刻引擎中对手球拍（左侧 x=0，facing=1）击球后的出射速度向量
+    """
+    rel_dist = (ball_y - opp_paddle_y) / paddle_h
+    rel_dist = max(-0.5, min(0.5, rel_dist))
+    # 对手在左侧 facing=1, sign = 1 - 2*1 = -1
+    theta = -rel_dist * (math.pi / 4.0)
+
+    cos_t, sin_t = math.cos(theta), math.sin(theta)
+    vx1 = cos_t * v_in[0] - sin_t * v_in[1]
+    vy1 = sin_t * v_in[0] + cos_t * v_in[1]
+
+    vx1 = -vx1
+
+    cos_mt, sin_mt = math.cos(-theta), math.sin(-theta)
+    vx_out = cos_mt * vx1 - sin_mt * vy1
+    vy_out = sin_mt * vx1 + cos_mt * vy1
+
+    # 引擎对 x 轴向速度的下限保护
+    if vx_out < 1.0:
+        speed_sq = vx_out**2 + vy_out**2
+        sign_y = 1.0 if vy_out >= 0 else -1.0
+        vy_out = sign_y * math.sqrt(max(0.0, speed_sq - 1.0))
+        vx_out = 1.0
+
+    return (vx_out * PADDLE_BOUNCE, vy_out * PADDLE_BOUNCE)
 
 
 def goto(y_target: float, y_cur: float) -> Optional[str]:
@@ -155,12 +224,7 @@ def pos_required(
     return target_paddle_y_center
 
 
-PADDLE_SPEED = 1.0   # 游戏里 Paddle.speed = 1
-PADDLE_BOUNCE = 1.2  # 游戏里 paddle_bounce = 1.2
-
-
 def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
-    # Determine side: player on right if paddle_x > table_width / 2
     is_right = paddle_frect.pos[0] > table_size[0] / 2.0
 
     if is_right:
@@ -190,8 +254,8 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
     if v is None:
         return goto(H / 2.0, paddle_y_cur)
 
-    # 调用离散物理仿真版 landing_point
-    is_me, final_y, (final_vx, final_vy) = landing_point(
+    # 预测球的运行轨迹与到达时间
+    is_me, final_y, (final_vx, final_vy), flight_time = landing_point(
         v,
         ball_topleft,
         ball_frect.size,
@@ -200,24 +264,67 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
     )
 
     if not is_me:
-        target_paddle_y = H / 2.0
+        # ------------------ 动态前瞻防守/预定位策略 ------------------
+        # 1. 计算对手在球到达前全力移动的最大距离
+        max_opp_dist = PADDLE_SPEED * flight_time
+        opp_h = other_paddle_frect.size[1]
+        opp_half = opp_h / 2.0
+
+        # 2. 对手拍心在球到达时的物理可达区间
+        opp_y_min = max(opp_half, opp_y - max_opp_dist)
+        opp_y_max = min(H - opp_half, opp_y + max_opp_dist)
+
+        # 3. 截取对手能够真正触碰击球的有效拍心区间 [hit_y_min, hit_y_max]
+        hit_y_min = max(opp_y_min, final_y - opp_half)
+        hit_y_max = min(opp_y_max, final_y + opp_half)
+
+        if hit_y_min <= hit_y_max:
+            # 对方能接到球：评估对方在区间边缘及中点击球时，球回弹到我方的潜在落点范围
+            ball_h = ball_frect.size[1]
+            opp_ball_topleft = (0.0, final_y - ball_h / 2.0)
+            ret_y_list = []
+
+            sample_points = (hit_y_min, hit_y_max, (hit_y_min + hit_y_max) / 2.0)
+            for y_opp in sample_points:
+                v_out = get_bounce_v(
+                    (final_vx, final_vy), final_y, y_opp, opp_h
+                )
+                _, ret_y, _, _ = landing_point(
+                    v_out,
+                    opp_ball_topleft,
+                    ball_frect.size,
+                    my_paddle_x,
+                    table_size,
+                )
+                ret_y_list.append(ret_y)
+
+            # 我方预测受击落点的上限与下限
+            min_ret_y = min(ret_y_list)
+            max_ret_y = max(ret_y_list)
+
+            # 我方拍子前往潜在受击范围的中点进行预定位
+            target_paddle_y = (min_ret_y + max_ret_y) / 2.0
+        else:
+            # 对手无法赶到落点（必胜球/对方接不到）：保持中点防守
+            target_paddle_y = H / 2.0
+        # -----------------------------------------------------------
+
     else:
+        # 我方攻击/进攻击球决策逻辑
         hit_pos = (my_paddle_x, final_y)
         v_in = (final_vx, final_vy)
         paddle_h = paddle_frect.size[1]
         half_h = paddle_h / 2.0
         opp_half = other_paddle_frect.size[1] / 2.0
-        speed_in = length(v_in)  # 复用 length 辅助函数
+        speed_in = length(v_in)
 
-        # 4 个候选：直接上/下、反弹上/下
         corner_defs = {
             "up_direct": (0.0, 0.0),
             "down_direct": (0.0, float(H)),
-            "up_bank": (0.0, 2.0 * H),     # 经下墙反弹 -> 上角
-            "down_bank": (0.0, -float(H)), # 经上墙反弹 -> 下角
+            "up_bank": (0.0, 2.0 * H),
+            "down_bank": (0.0, -float(H)),
         }
 
-        # 分别求拍位，过滤掉出界的位置
         feasible = {}
         for name, corner in corner_defs.items():
             ang = angle_required(hit_pos, corner)
@@ -226,21 +333,18 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
                 feasible[name] = ty
 
         def time_to(corner):
-            """球从 hit_pos 沿（展开后的）直线到 corner 的飞行时间。"""
             if speed_in <= 0:
                 return float("inf")
             dx = corner[0] - hit_pos[0]
             dy = corner[1] - hit_pos[1]
-            dist = length((dx, dy))  # 复用 length 辅助函数
+            dist = length((dx, dy))
             return dist / (PADDLE_BOUNCE * speed_in)
 
         def opp_time_to_y(corner_y):
-            """对手拍心从 opp_y 到达最接近 corner_y 的可达位置所需时间。"""
             target = min(max(corner_y, opp_half), H - opp_half)
             return abs(opp_y - target) / PADDLE_SPEED
 
-        # 1) 先看两个“直接打角”
-        direct_late = []  # 对手来不及的直接角
+        direct_late = []
         for name in ("up_direct", "down_direct"):
             if name not in feasible:
                 continue
@@ -253,9 +357,7 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
         target_paddle_y = None
 
         if direct_late:
-            # 有直接角来不及 -> 直接打这个位置
             if len(direct_late) == 2:
-                # 两个都来不及，选离对手更远的那个
                 if opp_y > H / 2.0:
                     target_paddle_y = feasible["up_direct"]
                 else:
@@ -263,8 +365,7 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
             else:
                 target_paddle_y = feasible[direct_late[0]]
         else:
-            # 2) 两个直接角都来得及（或不可行）-> 反弹一次打远角
-            prefer_up = opp_y > H / 2.0  # 对手偏下 -> 上角更远
+            prefer_up = opp_y > H / 2.0
             primary_bank = "up_bank" if prefer_up else "down_bank"
             alt_bank = "down_bank" if prefer_up else "up_bank"
 
@@ -273,7 +374,6 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
             elif alt_bank in feasible:
                 target_paddle_y = feasible[alt_bank]
             else:
-                # 全部不可行 -> 回退到原逻辑
                 if opp_y > H / 2.0:
                     primary_corner = (0.0, 0.0)
                     alt_corner = (0.0, float(H))
@@ -289,4 +389,3 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
                 target_paddle_y = ty
 
     return goto(target_paddle_y, paddle_y_cur)
-
