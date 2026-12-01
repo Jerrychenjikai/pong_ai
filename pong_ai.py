@@ -183,6 +183,40 @@ def get_bounce_v(
     return (vx_out * PADDLE_BOUNCE, vy_out * PADDLE_BOUNCE)
 
 
+def get_my_bounce_v(
+    v_in: tuple[float, float],
+    ball_y: float,
+    my_paddle_y: float,
+    paddle_h: float,
+) -> tuple[float, float]:
+    """
+    复刻引擎中我方球拍（右侧，facing=0）击球后的出射速度向量
+    """
+    rel_dist = (ball_y - my_paddle_y) / paddle_h
+    rel_dist = max(-0.5, min(0.5, rel_dist))
+    # 我方在右侧 facing=0, sign = 1 - 2*0 = 1
+    theta = rel_dist * (math.pi / 4.0)
+
+    cos_t, sin_t = math.cos(theta), math.sin(theta)
+    vx1 = cos_t * v_in[0] - sin_t * v_in[1]
+    vy1 = sin_t * v_in[0] + cos_t * v_in[1]
+
+    vx1 = -vx1
+
+    cos_mt, sin_mt = math.cos(-theta), math.sin(-theta)
+    vx_out = cos_mt * vx1 - sin_mt * vy1
+    vy_out = sin_mt * vx1 + cos_mt * vy1
+
+    # 引擎对右侧球拍 x 轴向速度的下限保护：v[0]*(2*0-1) < 1  =>  vx_out > -1.0
+    if vx_out > -1.0:
+        speed_sq = vx_out**2 + vy_out**2
+        sign_y = 1.0 if vy_out >= 0 else -1.0
+        vy_out = sign_y * math.sqrt(max(0.0, speed_sq - 1.0))
+        vx_out = -1.0
+
+    return (vx_out * PADDLE_BOUNCE, vy_out * PADDLE_BOUNCE)
+
+
 def goto(y_target: float, y_cur: float) -> Optional[str]:
     if abs(y_cur - y_target) < 1.0:
         return None
@@ -203,7 +237,11 @@ def pos_required(
     hit_pos: tuple[float, float],
     hit_angle: tuple[float, float],
     racket_length: float,
-) -> float:
+) -> tuple[float, bool]:
+    """
+    计算达到角度所需球拍中心位置，并检测所需偏转角是否在引擎允许的最大 22.5 度范围内。
+    返回值：(目标球拍中心y坐标, 角度是否合法/未超限)
+    """
     vx_in, vy_in = hit_angle
     alpha_in = math.atan2(vy_in, vx_in)
 
@@ -214,14 +252,15 @@ def pos_required(
     theta = math.atan2(math.sin(diff), math.cos(diff)) / 2.0
 
     max_theta = math.pi / 8.0
-    theta = max(-max_theta, min(max_theta, theta))
+    # 判定所需偏转角是否在物理极限范围内
+    is_angle_valid = -max_theta - 1e-9 <= theta <= max_theta + 1e-9
 
-    d_rel = theta / (math.pi / 4.0)
-    d_rel = max(-0.5, min(0.5, d_rel))
+    theta_clamped = max(-max_theta, min(max_theta, theta))
+    d_rel = theta_clamped / (math.pi / 4.0)
 
     ball_y_center = hit_pos[1]
     target_paddle_y_center = ball_y_center - d_rel * racket_length
-    return target_paddle_y_center
+    return target_paddle_y_center, is_angle_valid
 
 
 def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
@@ -265,21 +304,17 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
 
     if not is_me:
         # ------------------ 动态前瞻防守/预定位策略 ------------------
-        # 1. 计算对手在球到达前全力移动的最大距离
         max_opp_dist = PADDLE_SPEED * flight_time
         opp_h = other_paddle_frect.size[1]
         opp_half = opp_h / 2.0
 
-        # 2. 对手拍心在球到达时的物理可达区间
         opp_y_min = max(opp_half, opp_y - max_opp_dist)
         opp_y_max = min(H - opp_half, opp_y + max_opp_dist)
 
-        # 3. 截取对手能够真正触碰击球的有效拍心区间 [hit_y_min, hit_y_max]
         hit_y_min = max(opp_y_min, final_y - opp_half)
         hit_y_max = min(opp_y_max, final_y + opp_half)
 
         if hit_y_min <= hit_y_max:
-            # 对方能接到球：评估对方在区间边缘及中点击球时，球回弹到我方的潜在落点范围
             ball_h = ball_frect.size[1]
             opp_ball_topleft = (0.0, final_y - ball_h / 2.0)
             ret_y_list = []
@@ -298,25 +333,19 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
                 )
                 ret_y_list.append(ret_y)
 
-            # 我方预测受击落点的上限与下限
             min_ret_y = min(ret_y_list)
             max_ret_y = max(ret_y_list)
-
-            # 我方拍子前往潜在受击范围的中点进行预定位
             target_paddle_y = (min_ret_y + max_ret_y) / 2.0
         else:
-            # 对手无法赶到落点（必胜球/对方接不到）：保持中点防守
             target_paddle_y = H / 2.0
         # -----------------------------------------------------------
 
     else:
-        # 我方攻击/进攻击球决策逻辑
+        # ------------------ 我方进攻击球决策逻辑 ------------------
         hit_pos = (my_paddle_x, final_y)
         v_in = (final_vx, final_vy)
         paddle_h = paddle_frect.size[1]
         half_h = paddle_h / 2.0
-        opp_half = other_paddle_frect.size[1] / 2.0
-        speed_in = length(v_in)
 
         corner_defs = {
             "up_direct": (0.0, 0.0),
@@ -325,14 +354,16 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
             "down_bank": (0.0, -float(H)),
         }
 
+        # 1. 严格筛选真正的可行路线 (角度未超限 AND 球拍未越界)
         feasible = {}
         for name, corner in corner_defs.items():
             ang = angle_required(hit_pos, corner)
-            ty = pos_required(ang, hit_pos, v_in, paddle_h)
-            if (ty - half_h >= -1e-9) and (ty + half_h <= H + 1e-9):
+            ty, is_angle_valid = pos_required(ang, hit_pos, v_in, paddle_h)
+            if is_angle_valid and (ty - half_h >= -1e-9) and (ty + half_h <= H + 1e-9):
                 feasible[name] = ty
 
         def time_to(corner):
+            speed_in = length(v_in)
             if speed_in <= 0:
                 return float("inf")
             dx = corner[0] - hit_pos[0]
@@ -341,9 +372,11 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
             return dist / (PADDLE_BOUNCE * speed_in)
 
         def opp_time_to_y(corner_y):
+            opp_half = other_paddle_frect.size[1] / 2.0
             target = min(max(corner_y, opp_half), H - opp_half)
             return abs(opp_y - target) / PADDLE_SPEED
 
+        # 2. 优选打法：直击对方赶不及拦截的角落
         direct_late = []
         for name in ("up_direct", "down_direct"):
             if name not in feasible:
@@ -365,6 +398,7 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
             else:
                 target_paddle_y = feasible[direct_late[0]]
         else:
+            # 3. 次选打法：折线反弹打法
             prefer_up = opp_y > H / 2.0
             primary_bank = "up_bank" if prefer_up else "down_bank"
             alt_bank = "down_bank" if prefer_up else "up_bank"
@@ -373,19 +407,36 @@ def pong_ai(paddle_frect, other_paddle_frect, ball_frect, table_size):
                 target_paddle_y = feasible[primary_bank]
             elif alt_bank in feasible:
                 target_paddle_y = feasible[alt_bank]
-            else:
-                if opp_y > H / 2.0:
-                    primary_corner = (0.0, 0.0)
-                    alt_corner = (0.0, float(H))
-                else:
-                    primary_corner = (0.0, float(H))
-                    alt_corner = (0.0, 0.0)
 
-                angle_req = angle_required(hit_pos, primary_corner)
-                ty = pos_required(angle_req, hit_pos, v_in, paddle_h)
-                if (ty - half_h < 0.0) or (ty + half_h > H):
-                    angle_req = angle_required(hit_pos, alt_corner)
-                    ty = pos_required(angle_req, hit_pos, v_in, paddle_h)
-                target_paddle_y = ty
+        # 4. 新版保底策略：优选与次选均不可达时，在当前实际能够击到球的范围内，打到离对方当前位置最远的点
+        if target_paddle_y is None:
+            min_y = max(half_h, final_y - half_h)
+            max_y = min(H - half_h, final_y + half_h)
+
+            if min_y <= max_y:
+                best_ty = (min_y + max_y) / 2.0
+                max_dist = -1.0
+                num_samples = 21
+                ball_w, ball_h = ball_frect.size
+                ball_topleft_at_hit = (my_paddle_x - ball_w, final_y - ball_h / 2.0)
+
+                for i in range(num_samples):
+                    ty_cand = min_y + (max_y - min_y) * (i / (num_samples - 1))
+                    v_out = get_my_bounce_v(v_in, final_y, ty_cand, paddle_h)
+                    _, ret_y, _, _ = landing_point(
+                        v_out,
+                        ball_topleft_at_hit,
+                        ball_frect.size,
+                        my_paddle_x,
+                        table_size,
+                    )
+                    dist = abs(ret_y - opp_y)
+                    if dist > max_dist:
+                        max_dist = dist
+                        best_ty = ty_cand
+                target_paddle_y = best_ty
+            else:
+                target_paddle_y = H / 2.0
+        # -----------------------------------------------------------
 
     return goto(target_paddle_y, paddle_y_cur)
